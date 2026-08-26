@@ -32,6 +32,8 @@ If a WoW API call errors or returns nonsense on this client, **check this list f
 | SavedVariables numeric keys | `[33763]` (number) and `"33763"` (string) are **DIFFERENT table keys** — dot-path get/set with string segments hit the string key while defaults use numeric | `Settings:normalizeSegment()` converts integer-looking path segments to numbers |
 | `C_Timer` handle `Cancel()` | **UNRELIABLE — a "cancelled" timer can still fire** (verified live 2026-08-10: a cancelled timer fired after the event it was meant to be cancelled by) | named timers with an `active` flag (`BB.Utils.Timers`) — `handle:Cancel()` is best-effort only |
 | `CompactUnitFrame_UpdateBuff` | **NOT hookable on TBC 2.5.6** — the function does not exist (zero references in installed addons; the C-rendered auras skip the Lua buff pipeline). `CompactUnitFrame_UpdateAuras`/`buffFrames` are also absent on 2.5.6 | the real per-frame hook is **`CompactUnitFrame_UpdateAll(frame)`** (fires per compact frame on setup/reuse; used by SweepyBoop + BigDebuffs on this client) |
+| `CompactUnitFrame_UpdateAll` hook — NEVER replace the global | On 2.5.6 the nameplate unit frame is a **compact frame** (`NamePlateUnitFrameMixin` → `CompactUnitFrame_OnLoad`), so `CompactUnitFrame_UpdateAll` also fires inside Blizzard's **protected nameplate setup path** (`NamePlateBase:SetUnit → CompactUnitFrame_SetUpFrame → CompactUnitFrame_UpdateAll`). Friendly nameplates in instances are `ForbiddenNamePlate*` frames (restricted regions). **Replacing `_G.CompactUnitFrame_UpdateAll` with addon code is the exact taint bug** that produced `calling 'Hide' on bad self` / `UnitIsUnit(nil)` / `GetScaledRect → Action[FrameMeasurement] failed because[Can't measure restricted regions]` with `Lua Taint: BloomBuddy`. `_G.SecureHook` is **NIL** on this client, so the `if SecureHook then SecureHook(...) else _G.x = function(...) end` pattern silently **replaces the global** → taint. | **Always `hooksecurefunc("CompactUnitFrame_UpdateAll", cb)`** (proven by BigDebuffs + SweepyBoop on this client). Also **filter by frame name** (`^CompactPartyFrame` / `^CompactRaid`) and `IsGroupUnit(unit)` — nameplates pass the hook too and must never be touched. Untrack non-matching frames. |
+| `IsGroupUnit(unit)` | **NOT a global on 2.5.6** — SweepyBoop defines its own local helper; calling `_G.IsGroupUnit(unit)` → "attempt to call a nil value" | use a **string check** instead: `unit == "player" or unit:sub(1,5) == "party" or unit:sub(1,4) == "raid"` (false for `nameplate<N>` / `target` / nil). BloomBuddy's `isGroupUnit()` helper does exactly this |
 | Compact-frame buff icons | **C-rendered on 2.5.6** — no Lua-accessible per-buff icon to `SetSize`, no `buffFrames` array, **no per-buff hide filter** (you can only hide ALL buffs via `raidFramesDisplayBuffs` CVar / "display buffs" option, all-or-nothing) | draw a **custom overlay icon** on the frame (SweepyBoop pattern): child frame + texture, unit from `frame.displayedUnit or frame.unit`, detect by spellID via `GetAuraDataByIndex` |
 | `frame.auraSize` (compact frames) | Scales **ALL** buffs+debuffs of a member uniformly; often nil until an addon writes it; the C layout only re-reads it on a full `CompactUnitFrame_UpdateAll` | do NOT use it to single out one buff — that is not possible |
 
@@ -45,21 +47,38 @@ if (aura and aura.spellId == 33763) then ... end                      -- .spellI
 - Filter strings: `"HELPFUL"` (buffs), `"HARMFUL"` (debuffs), `"PLAYER"`, `"RAID"`, etc. — the standard filter.
 - `C_UnitAuras.GetPlayerAuraBySpellID(spellID)` returns the player's own aura object (or nil).
 
-### Hook a global function safely (SecureHook)
-`SecureHook` is available on 2.5.x (secure templates exist). Prefer it over wrapping, but guard for environments without it:
+### Hook a global function safely — use `hooksecurefunc`, never `SecureHook`
+`_G.SecureHook` is **NIL** on 2.5.6 (verified live — the `if SecureHook then SecureHook(...) else _G.x = function(...) end` pattern silently **replaces the global** and taints protected call paths). **Always use `hooksecurefunc`** instead:
 ```lua
-local SecureHook = _G.SecureHook;
-if (SecureHook) then
-    SecureHook("CompactUnitFrame_UpdateBuff", afterHandler);
-else
-    local orig = _G.CompactUnitFrame_UpdateBuff;
-    _G.CompactUnitFrame_UpdateBuff = function(...)
-        local a, b, c, d, e, f = orig(...);
-        afterHandler(...);
-        return a, b, c, d, e, f;
-    end;
-end
+hooksecurefunc("CompactUnitFrame_UpdateAll", function(frame)
+    -- filter by name + group unit; never touch nameplates
+    local name = frame:GetName();
+    if (not name)
+        or not (
+            name:match("^CompactPartyFrame")
+            or name:match("^CompactRaid")
+        )
+    then
+        return;
+    end
+
+    if (frame:IsForbidden()) then return; end
+
+    local unit = frame.displayedUnit or frame.unit;
+    if (not unit
+        or not (
+            unit == "player"
+            or unit:sub(1, 5) == "party"
+            or unit:sub(1, 4) == "raid"
+        )
+    ) then
+        return;
+    end
+
+    -- ...overlay logic for party/raid only...
+end);
 ```
+Also wrap in `pcall` if the global might not exist yet at hook time.
 
 ### Feature detection
 Guard everything modern with `_G.X or (C_X and C_X.Y)` — never assume a global exists.
@@ -78,6 +97,11 @@ end
   Lua-accessible per-icon to resize, no per-buff hide. Real hook point: `CompactUnitFrame_UpdateAll`.
   Frame names: `CompactPartyFrameMember<N>` / `CompactRaidFrame<N>`; unit via
   `frame.displayedUnit or frame.unit`. Show a custom overlay icon (SweepyBoop pattern).
+- **WARNING — nameplates ARE compact frames on this client** and fire `CompactUnitFrame_UpdateAll`
+  inside Blizzard's protected nameplate setup (`ForbiddenNamePlate*` in instances). If the hook
+  callback does not filter by name (`^CompactPartyFrame` / `^CompactRaid`) it will create overlays
+  on nameplates → frame taint → `Can't measure restricted regions` errors. **Always filter, and
+  hook with `hooksecurefunc` (never replace the global).**
 - **Matching:** by **spellID** via `GetAuraDataByIndex(unit, i, "HELPFUL")`; iterate until nil.
 - **Overlay:** child frame + one texture (`GetSpellTexture` / the Lifebloom texture), sized
   `OVERLAY_BASE_SIZE * scale`, cached on the compact frame.

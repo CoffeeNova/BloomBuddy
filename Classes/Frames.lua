@@ -12,7 +12,6 @@ local tostring = _G.tostring;
 local GetTime = _G.GetTime;
 local UnitExists = _G.UnitExists;
 local UnitGUID = _G.UnitGUID;
-local SecureHook = _G.SecureHook;
 local CooldownFrame_Set = _G.CooldownFrame_Set;
 local CooldownFrame_Clear = _G.CooldownFrame_Clear;
 
@@ -34,15 +33,38 @@ end
 local function frameEnabled(frame)
     local unit = frame and (frame.displayedUnit or frame.unit);
 
-    if unit and unit:sub(1, 5) == "party" then
-        return BB.Settings:get("party") ~= false;
+    if not unit then
+        return false;
     end
 
-    if unit and unit:sub(1, 4) == "raid" then
+    local isPlayer =
+        unit == "player";
+    local isParty =
+        isPlayer
+        or unit:sub(1, 5) == "party";
+    local isRaid =
+        unit:sub(1, 4) == "raid";
+
+    if not isParty
+        and not isRaid then
+        return false;
+    end
+
+    if isRaid then
         return BB.Settings:get("raid") ~= false;
     end
 
     return BB.Settings:get("party") ~= false;
+end
+
+local function isGroupUnit(unit)
+    if not unit then
+        return false;
+    end
+
+    return unit == "player"
+        or unit:sub(1, 5) == "party"
+        or unit:sub(1, 4) == "raid";
 end
 
 local function getScale()
@@ -838,6 +860,32 @@ function Frames:onCompactUnitFrameUpdateAll(
         return;
     end
 
+    local ok, name =
+        pcall(
+            frame.GetName,
+            frame
+        );
+
+    if not ok
+        or not name
+        or not (
+            name:match("^CompactPartyFrame")
+            or name:match("^CompactRaid")
+        ) then
+        self._frames[frame] = nil;
+
+        return;
+    end
+
+    local unit =
+        frame.displayedUnit
+        or frame.unit;
+
+    if not unit
+        or not isGroupUnit(unit) then
+        return;
+    end
+
     self._frames[frame] = true;
 
     updateFrame(
@@ -871,31 +919,23 @@ local function hookAfter(
     funcName,
     callback
 )
-    local original =
+    local func =
         _G[funcName];
 
-    if not original then
+    if not func then
         return false;
     end
 
-    if SecureHook then
-        SecureHook(
+    local ok =
+        pcall(
+            _G.hooksecurefunc,
             funcName,
             callback
         );
 
-        return true;
+    if not ok then
+        return false;
     end
-
-    _G[funcName] =
-        function(...)
-            local a, b, c, d, e, f =
-                original(...);
-
-            callback(...);
-
-            return a, b, c, d, e, f;
-        end;
 
     return true;
 end
