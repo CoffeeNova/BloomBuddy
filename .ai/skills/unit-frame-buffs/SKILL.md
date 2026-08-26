@@ -28,15 +28,21 @@ resizes or hides individual native compact-frame buffs on this client.
 Working addons on this client (SweepyBoop `RaidFrames/BuffHelper.lua`, BigDebuffs) draw **their own
 icons** on compact frames instead of touching native ones. This is the pattern BloomBuddy uses:
 
-1. **Hook `CompactUnitFrame_UpdateAll`** (the real per-frame hook on 2.5.6 — fires for every compact
-   party/raid frame as it's set up / reused). `CompactUnitFrame_UpdateBuff` does **NOT** exist on 2.5.6.
-   ```lua
-   if type(CompactUnitFrame_UpdateAll) == "function" then
-       hooksecurefunc("CompactUnitFrame_UpdateAll", function(frame) ... end)
-   end
-   ```
-2. **Frame filter** by name: starts with `CompactPartyFrame` (party) or `CompactRaid` (raid).
-   Guard with `frame:IsForbidden()` and `frame:IsShown()`.
+ 1. **Hook `CompactUnitFrame_UpdateAll`** (the real per-frame hook on 2.5.6 — fires for every compact
+    party/raid frame as it's set up / reused). `CompactUnitFrame_UpdateBuff` does **NOT** exist on 2.5.6.
+    **Use `hooksecurefunc` — never `_G.SecureHook`, which is NIL on this client** (the
+    `if SecureHook then SecureHook(...) else _G.x = function(...) end` pattern replaces the global and
+    taints Blizzard's protected nameplate path → `Lua Taint: BloomBuddy`).
+    ```lua
+    if type(CompactUnitFrame_UpdateAll) == "function" then
+        hooksecurefunc("CompactUnitFrame_UpdateAll", function(frame) ... end)
+    end
+    ```
+ 2. **Frame filter** by name: starts with `CompactPartyFrame` (party) or `CompactRaid` (raid).
+    **Nameplates are compact frames on this client and also fire this hook inside Blizzard's protected
+    nameplate setup (`ForbiddenNamePlate*` in instances) — an unfiltered hook that touches them causes
+    frame taint (`GetScaledRect → Can't measure restricted regions`).** Guard with `frame:IsForbidden()`,
+    an explicit name match, and a **string-based** group check (`unit == "player" or unit:sub(1,5)=="party" or unit:sub(1,4)=="raid"`). **`IsGroupUnit` is NOT a global on 2.5.6** (calling it → "attempt to call a nil value"); do not use it. Untrack non-matching frames.
 3. **Unit**: `local unit = frame.displayedUnit or frame.unit;`.
 4. **Detect Lifebloom** by spellID (see below).
 5. **Draw** a child frame with one texture (Lifebloom icon) on the member frame; show/hide it.
@@ -108,8 +114,11 @@ Druid (`/run for _, id in ipairs(BB.Data.Constants.LIFEBLOOM_SPELL_IDS) do print
 
 ## General gotchas
 
-- **`SecureHook` first, manual wrapper as fallback** (`_G.SecureHook` guard — see `wow-api-20506`).
-  A manual wrapper MUST return the original's values.
+  - **Hook with `hooksecurefunc` only — `_G.SecureHook` is NIL on 2.5.6.** A manual `else _G.x = function(...) end`
+  wrapper REPLACES the global and taints Blizzard's protected nameplate path (the `Lua Taint: BloomBuddy`
+  bug). The only safe hook is `hooksecurefunc("CompactUnitFrame_UpdateAll", cb)`; filter by frame name +
+  a **string-based** group check (NOT `IsGroupUnit` — not a global here) so nameplates (which also fire
+  the hook) are never touched (see `wow-api-20506`).
 - **`GetChildren()` returns multiple values, not a table** — wrap: `ipairs({ frame:GetChildren() })`.
 - **Only scan what's needed.** Check `enabled`/`party`/`raid` settings before scanning; return early.
 - **The ticker is cheap but noisy in debug** — log its counts through `BB:debugPrint` (only when
